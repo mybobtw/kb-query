@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Data;
+using System.Diagnostics;
 using System.Drawing;
 using System.Globalization;
 using System.IO;
@@ -31,81 +32,190 @@ namespace KbQuery_x64
     static class Program
     {
         [STAThread]
-        static void Main()
+        static void Main(string[] args)
         {
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
-            Application.Run(new MainForm());
+            bool created;
+            using (var m = new System.Threading.Mutex(true, @"Local\KbQuery_x64_Single", out created))
+            {
+                if (!created)
+                {
+                    MessageBox.Show("程式已在執行中（請至系統匣開啟）。", "Windows KB 更新查詢");
+                    return;
+                }
+                bool tray = args.Any(a => string.Equals(a, "--tray", StringComparison.OrdinalIgnoreCase));
+                Application.Run(new MainForm(tray));
+            }
         }
     }
 
     class MainForm : Form
     {
         static readonly Regex KbRx = new Regex(@"KB\d+", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+        const string RunName = "KbQuery_x64";
+
+        static readonly Color CBlue = Color.FromArgb(0, 120, 215);
+        static readonly Color CGreen = Color.FromArgb(16, 124, 16);
+        static readonly Color COrange = Color.FromArgb(202, 81, 0);
+        static readonly Color CPurple = Color.FromArgb(104, 33, 122);
+        static readonly Color CTeal = Color.FromArgb(0, 128, 128);
+        static readonly Color CGray = Color.FromArgb(96, 96, 96);
 
         Label lblSys, lblStatus;
         TextBox txtSearch, txtBatch, txtResult;
         Button btnCompare, btnRefresh, btnExport;
+        CheckBox chkBoot;
         DataGridView grid;
         DataTable table;
         DataView view;
         Dictionary<string, Item> all = new Dictionary<string, Item>();
-        bool loading;
+        NotifyIcon notify;
+        bool loading, startHidden;
 
-        public MainForm()
+        static Font UiFont(FontStyle style)
         {
-            Text = "Windows KB 更新查詢";
-            Font = new Font("Microsoft JhengHei UI", 9f);
-            Size = new Size(1000, 720);
+            return new Font("Microsoft JhengHei UI", 14f, style, GraphicsUnit.Pixel);
+        }
+
+        static string BuildVersion()
+        {
+            try
+            {
+                string v = FileVersionInfo.GetVersionInfo(Application.ExecutablePath).ProductVersion;
+                return string.IsNullOrEmpty(v) || v.StartsWith("0.0.0") ? "dev" : v;
+            }
+            catch { return "dev"; }
+        }
+
+        public MainForm(bool startInTray)
+        {
+            startHidden = startInTray;
+            Font = UiFont(FontStyle.Regular);
+            Text = "Windows KB 更新查詢  v" + BuildVersion();
+            Size = new Size(1100, 800);
             StartPosition = FormStartPosition.CenterScreen;
             try
             {
-                using (var st = System.Reflection.Assembly.GetExecutingAssembly().GetManifestResourceStream("logo.png"))
-                using (var src = new Bitmap(st))
+                using (var s = System.Reflection.Assembly.GetExecutingAssembly().GetManifestResourceStream("logo.png"))
+                using (var src = new Bitmap(s))
                 using (var bmp = new Bitmap(src, new Size(32, 32)))
                     Icon = Icon.FromHandle(bmp.GetHicon());
             }
             catch { }
+
             BuildUi();
+            BuildTray();
             lblSys.Text = ReadSystemInfo();
-            Shown += delegate { Reload(); };
+            chkBoot.Checked = GetAutoStart();
+
+            var boot = new System.Windows.Forms.Timer { Interval = 300 };
+            boot.Tick += async delegate { boot.Stop(); boot.Dispose(); await StartupAsync(); };
+            boot.Start();
+        }
+
+        // 開機隱藏至系統匣：不讓表單在啟動時顯示
+        protected override void SetVisibleCore(bool value)
+        {
+            if (startHidden)
+            {
+                value = false;
+                if (!IsHandleCreated) CreateHandle();
+            }
+            base.SetVisibleCore(value);
+        }
+
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            notify.Visible = false;
+            notify.Dispose();
+            base.OnFormClosed(e);
+        }
+
+        void ShowMain()
+        {
+            startHidden = false;
+            if (!Visible) Show();
+            if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+            Activate();
+        }
+
+        void BuildTray()
+        {
+            var menu = new ContextMenuStrip();
+            menu.Items.Add("開啟主視窗", null, delegate { ShowMain(); });
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add("結束", null, delegate { Close(); });
+            notify = new NotifyIcon { Icon = Icon ?? SystemIcons.Application, Text = "Windows KB 更新查詢", ContextMenuStrip = menu, Visible = true };
+            notify.DoubleClick += delegate { ShowMain(); };
+        }
+
+        // ---------- UI ----------
+        static Button MakeBtn(string text, Color c)
+        {
+            var b = new Button
+            {
+                Text = text,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                FlatStyle = FlatStyle.Flat,
+                BackColor = c,
+                ForeColor = Color.White,
+                UseVisualStyleBackColor = false,
+                Padding = new Padding(8, 2, 8, 2),
+                Margin = new Padding(0, 0, 8, 0)
+            };
+            b.FlatAppearance.BorderSize = 0;
+            return b;
+        }
+
+        static Label MakeLbl(string text, Color back, Color fore)
+        {
+            return new Label { Text = text, AutoSize = true, BackColor = back, ForeColor = fore, Padding = new Padding(6, 3, 6, 3), Margin = new Padding(0, 4, 6, 4) };
         }
 
         void BuildUi()
         {
+            Controls.Add(BuildQueryPanel());
+        }
+
+        Control BuildQueryPanel()
+        {
             var root = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 5, Padding = new Padding(8) };
             root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 150));
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 180));
             root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
-            lblSys = new Label { AutoSize = true, Font = new Font(Font, FontStyle.Bold), Anchor = AnchorStyles.Left, Margin = new Padding(8, 0, 0, 0) };
+            lblSys = new Label { AutoSize = true, Font = UiFont(FontStyle.Bold), Anchor = AnchorStyles.Left, Margin = new Padding(8, 0, 0, 0), ForeColor = Color.FromArgb(26, 61, 124) };
             var head = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, WrapContents = false, Padding = new Padding(0, 0, 0, 6) };
             try
             {
-                using (var st = System.Reflection.Assembly.GetExecutingAssembly().GetManifestResourceStream("logo.png"))
-                    if (st != null)
-                        head.Controls.Add(new PictureBox { Image = Image.FromStream(st), SizeMode = PictureBoxSizeMode.Zoom, Size = new Size(48, 48) });
+                using (var s = System.Reflection.Assembly.GetExecutingAssembly().GetManifestResourceStream("logo.png"))
+                    if (s != null)
+                        head.Controls.Add(new PictureBox { Image = Image.FromStream(s), SizeMode = PictureBoxSizeMode.Zoom, Size = new Size(48, 48) });
             }
             catch { }
             head.Controls.Add(lblSys);
             root.Controls.Add(head, 0, 0);
 
             var searchRow = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, WrapContents = false };
-            searchRow.Controls.Add(new Label { Text = "關鍵字篩選（KB 或描述）：", AutoSize = true, Margin = new Padding(0, 6, 0, 0) });
+            searchRow.Controls.Add(MakeLbl("關鍵字篩選（KB 或描述）", Color.FromArgb(222, 236, 249), Color.FromArgb(26, 61, 124)));
             txtSearch = new TextBox { Width = 320 };
             txtSearch.TextChanged += delegate { ApplyFilter(); };
             searchRow.Controls.Add(txtSearch);
             root.Controls.Add(searchRow, 0, 1);
 
-            var box = new GroupBox { Text = "批次比對（貼上多個 KB，以逗號、空白或換行分隔）", Dock = DockStyle.Fill };
-            var inner = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 1 };
+            var box = new GroupBox { Text = "批次比對（貼上多個 KB，以逗號、空白或換行分隔）", Dock = DockStyle.Fill, ForeColor = COrange };
+            var inner = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 1, ForeColor = SystemColors.ControlText };
             inner.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 40));
             inner.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             inner.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 60));
             txtBatch = new TextBox { Multiline = true, ScrollBars = ScrollBars.Vertical, Dock = DockStyle.Fill, AcceptsReturn = true };
-            btnCompare = new Button { Text = "比對 >>", AutoSize = true, Anchor = AnchorStyles.None };
+            btnCompare = MakeBtn("比對 >>", COrange);
+            btnCompare.Anchor = AnchorStyles.None;
             btnCompare.Click += delegate { Compare(); };
             txtResult = new TextBox { Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, Dock = DockStyle.Fill };
             inner.Controls.Add(txtBatch, 0, 0);
@@ -131,26 +241,40 @@ namespace KbQuery_x64
                 RowHeadersVisible = false,
                 SelectionMode = DataGridViewSelectionMode.FullRowSelect,
                 BackgroundColor = SystemColors.Window,
+                EnableHeadersVisualStyles = false,
+                ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.AutoSize,
                 DataSource = view
             };
-            AddCol("KB", "KB編號", 110, DataGridViewAutoSizeColumnMode.None, null);
-            AddCol("InstalledOn", "安裝日期", 110, DataGridViewAutoSizeColumnMode.None, "yyyy-MM-dd");
-            AddCol("Source", "來源（QFE / WUA）", 130, DataGridViewAutoSizeColumnMode.None, null);
+            grid.ColumnHeadersDefaultCellStyle.BackColor = CTeal;
+            grid.ColumnHeadersDefaultCellStyle.ForeColor = Color.White;
+            AddCol("KB", "KB編號", 130, DataGridViewAutoSizeColumnMode.None, null);
+            AddCol("InstalledOn", "安裝日期", 130, DataGridViewAutoSizeColumnMode.None, "yyyy-MM-dd");
+            AddCol("Source", "來源（QFE / WUA）", 190, DataGridViewAutoSizeColumnMode.None, null);
             AddCol("Description", "更新描述", 100, DataGridViewAutoSizeColumnMode.Fill, null);
             root.Controls.Add(grid, 0, 3);
 
-            var bottom = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, WrapContents = false };
-            btnRefresh = new Button { Text = "重新整理", AutoSize = true };
+            var bottom = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, WrapContents = false, Padding = new Padding(0, 6, 0, 0) };
+            btnRefresh = MakeBtn("重新整理", CBlue);
             btnRefresh.Click += delegate { Reload(); };
-            btnExport = new Button { Text = "匯出 CSV", AutoSize = true };
+            btnExport = MakeBtn("匯出 CSV", CGreen);
             btnExport.Click += delegate { ExportCsv(); };
-            lblStatus = new Label { AutoSize = true, Margin = new Padding(12, 7, 0, 0) };
+            chkBoot = new CheckBox { Text = "隨 Windows 開機自動啟動（隱藏至系統匣）", AutoSize = true, ForeColor = CPurple, Margin = new Padding(12, 6, 0, 0) };
+            chkBoot.Click += delegate
+            {
+                try { SetAutoStart(chkBoot.Checked); }
+                catch (Exception ex)
+                {
+                    chkBoot.Checked = GetAutoStart();
+                    MessageBox.Show(this, "設定失敗：" + ex.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Error);
+                }
+            };
+            lblStatus = new Label { AutoSize = true, Margin = new Padding(12, 6, 0, 0), ForeColor = CGray };
             bottom.Controls.Add(btnRefresh);
             bottom.Controls.Add(btnExport);
+            bottom.Controls.Add(chkBoot);
             bottom.Controls.Add(lblStatus);
             root.Controls.Add(bottom, 0, 4);
-
-            Controls.Add(root);
+            return root;
         }
 
         void AddCol(string prop, string header, int width, DataGridViewAutoSizeColumnMode mode, string fmt)
@@ -165,6 +289,91 @@ namespace KbQuery_x64
             };
             if (fmt != null) c.DefaultCellStyle.Format = fmt;
             grid.Columns.Add(c);
+        }
+
+        // ---------- 開機自動啟動 ----------
+        static bool GetAutoStart()
+        {
+            try
+            {
+                using (var k = Registry.CurrentUser.OpenSubKey(RunKey))
+                    return k != null && k.GetValue(RunName) != null;
+            }
+            catch { return false; }
+        }
+
+        static void SetAutoStart(bool on)
+        {
+            using (var k = Registry.CurrentUser.CreateSubKey(RunKey))
+            {
+                if (on) k.SetValue(RunName, "\"" + Application.ExecutablePath + "\" --tray");
+                else k.DeleteValue(RunName, false);
+            }
+        }
+
+        // ---------- 啟動環境檢查 ----------
+        async Task StartupAsync()
+        {
+            Task<bool> q = RunQuery();
+            List<string[]> issues = await Task.Run(() => CheckEnv());
+            if (issues.Count > 0) ShowEnvDialog(issues);
+            await q;
+        }
+
+        // 每項 { 說明, 安裝／修復指令 }
+        static List<string[]> CheckEnv()
+        {
+            var l = new List<string[]>();
+            if (!Environment.Is64BitOperatingSystem)
+                l.Add(new[] { "此程式為 x64 版本，需要 64 位元 Windows。", "" });
+            try
+            {
+                using (var s = new ManagementObjectSearcher("SELECT Caption FROM Win32_OperatingSystem"))
+                using (var c = s.Get())
+                    foreach (ManagementBaseObject o in c) o.Dispose();
+            }
+            catch (Exception ex)
+            {
+                l.Add(new[] { "WMI 無法使用，QFE 查詢將失敗（" + ex.Message + "）。",
+                    "Start-Service winmgmt   # 需以系統管理員身分執行\r\nwinmgmt /verifyrepository\r\nDISM /Online /Cleanup-Image /RestoreHealth" });
+            }
+            if (Type.GetTypeFromProgID("Microsoft.Update.Session") == null)
+                l.Add(new[] { "找不到 Windows Update Agent（Microsoft.Update.Session），WUA 歷史查詢將失敗。",
+                    "DISM /Online /Cleanup-Image /RestoreHealth\r\nsfc /scannow   # 皆需以系統管理員身分執行" });
+            return l;
+        }
+
+        void ShowEnvDialog(List<string[]> issues)
+        {
+            var msg = new StringBuilder();
+            var cmds = new StringBuilder();
+            foreach (var i in issues)
+            {
+                msg.AppendLine("• " + i[0]);
+                if (i[1].Length > 0) { cmds.AppendLine("# " + i[0]); cmds.AppendLine(i[1]); cmds.AppendLine(); }
+            }
+            using (var f = new Form { Text = "環境檢查", Font = UiFont(FontStyle.Regular), StartPosition = FormStartPosition.CenterScreen, Size = new Size(760, 460), TopMost = true, Icon = Icon })
+            {
+                var t = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 4, Padding = new Padding(10) };
+                t.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+                t.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+                t.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+                t.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+                t.Controls.Add(new Label { Text = "偵測到缺少必要的元件或服務：", AutoSize = true, BackColor = COrange, ForeColor = Color.White, Padding = new Padding(6, 3, 6, 3) }, 0, 0);
+                t.Controls.Add(new Label { Text = msg.ToString(), AutoSize = true, MaximumSize = new Size(700, 0), Padding = new Padding(0, 6, 0, 6) }, 0, 1);
+                var tb = new TextBox { Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, Dock = DockStyle.Fill, Text = cmds.Length > 0 ? "請在 PowerShell（系統管理員）執行：\r\n\r\n" + cmds : "（無可用的安裝指令）" };
+                t.Controls.Add(tb, 0, 2);
+                var row = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill };
+                var copy = MakeBtn("複製指令", CBlue);
+                copy.Click += delegate { try { Clipboard.SetText(tb.Text); } catch { } };
+                var close = MakeBtn("關閉", CGray);
+                close.Click += delegate { f.Close(); };
+                row.Controls.Add(copy);
+                row.Controls.Add(close);
+                t.Controls.Add(row, 0, 3);
+                f.Controls.Add(t);
+                f.ShowDialog();
+            }
         }
 
         // ---------- 系統版本 ----------
@@ -196,9 +405,20 @@ namespace KbQuery_x64
         // ---------- 查詢 ----------
         async void Reload()
         {
-            if (loading) return;
+            await RunQuery();
+        }
+
+        void SetBusy(bool busy)
+        {
+            btnRefresh.Enabled = btnExport.Enabled = btnCompare.Enabled = !busy;
+        }
+
+        // 回傳 false 表示已有查詢進行中而略過
+        async Task<bool> RunQuery()
+        {
+            if (loading) return false;
             loading = true;
-            btnRefresh.Enabled = btnExport.Enabled = btnCompare.Enabled = false;
+            SetBusy(true);
             lblStatus.Text = "查詢中...";
             QueryResult res;
             try { res = await Task.Run(() => Query()); }
@@ -208,17 +428,20 @@ namespace KbQuery_x64
             table.BeginLoadData();
             table.Clear();
             foreach (var it in all.Values)
-            {
-                string src = it.Qfe && it.Wua ? "QFE + WUA" : (it.Qfe ? "QFE" : "WUA");
-                table.Rows.Add(it.KB, it.Date.HasValue ? (object)it.Date.Value : DBNull.Value, src, it.Desc);
-            }
+                table.Rows.Add(it.KB, it.Date.HasValue ? (object)it.Date.Value : DBNull.Value, SrcText(it), it.Desc);
             table.EndLoadData();
             ApplyFilter();
 
             loading = false;
-            btnRefresh.Enabled = btnExport.Enabled = btnCompare.Enabled = true;
+            SetBusy(false);
             if (res.Warnings.Count > 0)
                 lblStatus.Text += "　⚠ " + string.Join("；", res.Warnings);
+            return true;
+        }
+
+        static string SrcText(Item it)
+        {
+            return it.Qfe && it.Wua ? "QFE + WUA" : (it.Qfe ? "QFE" : "WUA");
         }
 
         static QueryResult Query()
@@ -352,7 +575,6 @@ namespace KbQuery_x64
                     ok.Add(kb + (it.Date.HasValue ? "  (" + it.Date.Value.ToString("yyyy-MM-dd") + ")" : ""));
                 else miss.Add(kb);
             }
-            string nl = Environment.NewLine;
             var sb = new StringBuilder();
             sb.AppendLine("已安裝 (" + ok.Count + ")：");
             foreach (var s in ok) sb.AppendLine("  ✔ " + s);
@@ -370,15 +592,14 @@ namespace KbQuery_x64
                 if (dlg.ShowDialog(this) != DialogResult.OK) return;
                 try
                 {
-                    using (var w = new StreamWriter(dlg.FileName, false, new UTF8Encoding(true)))
+                    var rows = view.Cast<DataRowView>().Select(r => new[]
                     {
-                        w.WriteLine("KB編號,安裝日期,來源,更新描述");
-                        foreach (DataRowView r in view)
-                        {
-                            string d = r["InstalledOn"] is DateTime ? ((DateTime)r["InstalledOn"]).ToString("yyyy-MM-dd") : "";
-                            w.WriteLine(string.Join(",", new[] { Csv(r["KB"]), Csv(d), Csv(r["Source"]), Csv(r["Description"]) }));
-                        }
-                    }
+                        Convert.ToString(r["KB"]),
+                        r["InstalledOn"] is DateTime ? ((DateTime)r["InstalledOn"]).ToString("yyyy-MM-dd") : "",
+                        Convert.ToString(r["Source"]),
+                        Convert.ToString(r["Description"])
+                    }).ToList();
+                    WriteCsv(dlg.FileName, rows);
                     MessageBox.Show(this, "已匯出：" + dlg.FileName, Text);
                 }
                 catch (Exception ex)
@@ -388,12 +609,20 @@ namespace KbQuery_x64
             }
         }
 
-        static string Csv(object o)
+        // UTF-8 with BOM，Excel 開啟不亂碼
+        static void WriteCsv(string path, IEnumerable<string[]> rows)
         {
-            string s = Convert.ToString(o) ?? "";
-            return "\"" + s.Replace("\"", "\"\"") + "\"";
+            using (var w = new StreamWriter(path, false, new UTF8Encoding(true)))
+            {
+                w.WriteLine("KB編號,安裝日期,來源,更新描述");
+                foreach (var r in rows)
+                    w.WriteLine(string.Join(",", r.Select(Csv)));
+            }
+        }
+
+        static string Csv(string s)
+        {
+            return "\"" + (s ?? "").Replace("\"", "\"\"") + "\"";
         }
     }
 }
-
-

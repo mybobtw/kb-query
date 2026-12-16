@@ -12,7 +12,7 @@ using System.Threading.Tasks;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
-namespace KbQuery
+namespace KbQuery_x64
 {
     class Item
     {
@@ -60,7 +60,7 @@ namespace KbQuery
             StartPosition = FormStartPosition.CenterScreen;
             try
             {
-                using (var st = System.Reflection.Assembly.GetExecutingAssembly().GetManifestResourceStream("WRAP-logo.png"))
+                using (var st = System.Reflection.Assembly.GetExecutingAssembly().GetManifestResourceStream("logo.png"))
                 using (var src = new Bitmap(st))
                 using (var bmp = new Bitmap(src, new Size(32, 32)))
                     Icon = Icon.FromHandle(bmp.GetHicon());
@@ -84,7 +84,7 @@ namespace KbQuery
             var head = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, WrapContents = false, Padding = new Padding(0, 0, 0, 6) };
             try
             {
-                using (var st = System.Reflection.Assembly.GetExecutingAssembly().GetManifestResourceStream("WRAP-logo.png"))
+                using (var st = System.Reflection.Assembly.GetExecutingAssembly().GetManifestResourceStream("logo.png"))
                     if (st != null)
                         head.Controls.Add(new PictureBox { Image = Image.FromStream(st), SizeMode = PictureBoxSizeMode.Zoom, Size = new Size(48, 48) });
             }
@@ -395,3 +395,5 @@ namespace KbQuery
         }
     }
 }
+
+
